@@ -63,13 +63,15 @@ func New(mgr *channels.Manager, version string) *Server {
 }
 
 func (s *Server) routes() {
-	s.mux.HandleFunc("/", s.handleIndex)
-	s.mux.HandleFunc("/favicon.ico", s.handleFavicon)
-	// healthz 刻意不过同站闸：它是**单实例探测**用的，由第二次双击起来的那个
-	// 进程发起（非浏览器，不带那两个头，本来就会被放过），而且只回版本号。
-	s.mux.HandleFunc("/healthz", s.handleHealthz)
-	// 每个 /api 端点都过一道同站闸，见 sameOrigin。
+	// 每个端点都过 guard 的两道闸（环回 Host + 同站），见 guard。
 	api := func(path string, h http.HandlerFunc) { s.mux.HandleFunc(path, guard(h)) }
+	api("/", s.handleIndex)
+	api("/favicon.ico", s.handleFavicon)
+	// healthz 是**单实例探测**用的，由第二次双击起来的那个进程发起，只回版本号。
+	// 它同样要过闸：探测是本机发的 HTTP 请求（Host 是 127.0.0.1，又不带浏览器
+	// 那两个头），两道闸都放过；而恶意网页靠它能探出「这台机器装了 mcp-hub」，
+	// 没有理由把这个指纹白送出去。
+	api("/healthz", s.handleHealthz)
 	api("/api/descriptors", s.handleDescriptors)
 	api("/api/channels", s.handleChannels) // GET 列表 / POST 保存
 	api("/api/channels/test", s.handleTest)
@@ -153,18 +155,31 @@ func ProbeRunning(port int) (string, bool) {
 	return url, out.App == healthApp
 }
 
-// guard 挡住跨站请求。
+// guard 挡住来自网页的请求，两道闸都要过。
 //
 // 这个页面是一个**没有登录**的本机 HTTP 服务：用户在浏览器里打开的任何一个
-// 网页都能向 127.0.0.1:7801 发 POST。原先的端点最多改渠道配置，现在还能写
-// NapCat 的配置文件、启动一个进程 —— 没有这道闸，一个恶意网页就能借它在
-// 用户机器上运行程序。
+// 网页都能向 127.0.0.1:7801 发 POST。端点能改渠道配置、写 NapCat 的配置文件、
+// 启动一个进程，还能拿钥匙串里的凭据去连一台服务器 —— 没有这道闸，一个恶意
+// 网页就能借它在用户机器上运行程序、把凭据送出去。
+//
+// 第一道：Host 必须是环回地址。
+//
+// 光有同站检查挡不住 DNS rebinding：攻击者把自己的域名解析到 127.0.0.1，
+// 浏览器以为还在访问 evil.com，于是 Origin 和 Host 都是 evil.com:7801 ——
+// 两边一致，同站闸会放过。而浏览器填的 Host 永远是用户访问的那个域名，
+// 不可能变成 127.0.0.1，所以这道闸能把那条路堵死。
+//
+// 第二道：同站检查。
 //
 // 浏览器对跨站 fetch 一定带 Origin，对同站 fetch 带 Sec-Fetch-Site: same-origin，
 // 而网页脚本**无法伪造**这两个头。两个头都没有时放过：那是 curl 这类非浏览器
 // 调用，而同机进程本来就能直接执行代码，不需要绕我们。
 func guard(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !feishuweb.LoopbackHost(r) {
+			writeErr(w, http.StatusForbidden, fmt.Errorf("只接受 127.0.0.1 上的请求"))
+			return
+		}
 		if !sameOrigin(r) {
 			writeErr(w, http.StatusForbidden, fmt.Errorf("跨站请求已拒绝"))
 			return

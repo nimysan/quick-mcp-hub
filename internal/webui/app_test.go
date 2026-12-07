@@ -24,7 +24,7 @@ import (
 func TestFaviconIsServedAndDeclared(t *testing.T) {
 	s := New(nil, "test")
 	rec := httptest.NewRecorder()
-	s.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/favicon.ico", nil))
+	s.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7801/favicon.ico", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("/favicon.ico 状态 %d", rec.Code)
 	}
@@ -139,7 +139,7 @@ func TestLogEndpoint(t *testing.T) {
 func TestHealthzIsReachableWithoutBrowserHeaders(t *testing.T) {
 	s := New(nil, "v1.2.3")
 	rec := httptest.NewRecorder()
-	s.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	s.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7801/healthz", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("状态 %d", rec.Code)
 	}
