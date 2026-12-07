@@ -103,7 +103,50 @@
    文案逐条取自稿子，不是我自己编的。 */
 
 const $ = (s,el=document)=>el.querySelector(s);
-const api = async (url,opt)=>{const r=await fetch(url,opt);return r.json()};
+
+/* 配置页口令。
+   首次打开时它在地址栏里（程序拼上去的）。收进 sessionStorage 之后立刻把
+   地址栏清干净——页面上那几个外链不该把口令带进 Referer，浏览器历史里也
+   不该留。
+   sessionStorage 按标签页隔离：同一个标签页刷新还在，另开一个标签页手动敲
+   127.0.0.1:7801 则没有，后端会挡住并提示从托盘菜单打开。那正是这道闸要的
+   效果。 */
+const TOKEN_KEY = "mcphub.uiToken";
+(()=>{
+  try{
+    const u = new URL(location.href);
+    const t = u.searchParams.get("t");
+    if(!t) return;
+    sessionStorage.setItem(TOKEN_KEY, t);
+    u.searchParams.delete("t");
+    history.replaceState(null, "", u.pathname + (u.search||"") + u.hash);
+  }catch(e){/* 地址栏清不掉不该让页面起不来 */}
+})();
+const uiToken = ()=>{ try{ return sessionStorage.getItem(TOKEN_KEY)||""; }catch(e){ return ""; } };
+
+let tokenErrorShown = false;
+function showTokenError(){
+  if(tokenErrorShown) return;
+  tokenErrorShown = true;
+  const bar = document.createElement("div");
+  bar.setAttribute("role","alert");
+  bar.style.cssText = "position:fixed;left:0;right:0;top:0;z-index:9999;padding:12px 16px;"
+    + "background:var(--color-danger,#b3261e);color:#fff;font-size:14px;text-align:center";
+  bar.textContent = "配置页口令无效或已过期。请从托盘菜单重新打开配置页。";
+  document.body.appendChild(bar);
+}
+
+const api = async (url,opt={})=>{
+  const headers = new Headers(opt.headers||{});
+  const t = uiToken();
+  if(t) headers.set("X-MCPHub-Token", t);
+  const r = await fetch(url, {...opt, headers});
+  if(r.status === 403){
+    showTokenError();
+    return {ok:false, error:"配置页口令无效，请从托盘菜单重新打开配置页"};
+  }
+  return r.json();
+};
 const esc = s => String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const ic = (n,cls='ic') => `<svg class="${cls}"><use href="#i-${n}"/></svg>`;
 

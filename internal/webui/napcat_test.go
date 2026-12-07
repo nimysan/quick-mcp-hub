@@ -43,6 +43,7 @@ func TestGuardBlocksCrossSite(t *testing.T) {
 			// 所以 403 和 200 的区别干净地只反映闸的判断。
 			r := httptest.NewRequest(http.MethodPost, "/api/napcat/detect", strings.NewReader(`{}`))
 			r.Host = "127.0.0.1:7801"
+			r.Header.Set(tokenHeader, s.token)
 			for k, v := range c.headers {
 				r.Header.Set(k, v)
 			}
@@ -78,6 +79,7 @@ func ncPost(t *testing.T, s *Server, path, body string) map[string]any {
 	r.Host = "127.0.0.1:7801"
 	r.Header.Set("Sec-Fetch-Site", "same-origin")
 	r.Header.Set("Origin", "http://127.0.0.1:7801")
+	r.Header.Set(tokenHeader, s.token)
 	rec := httptest.NewRecorder()
 	s.mux.ServeHTTP(rec, r)
 	if rec.Code != http.StatusOK {

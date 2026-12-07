@@ -36,6 +36,7 @@ func TestFeishuJobWithoutExtension(t *testing.T) {
 	s := New(nil, "test")
 	req := httptest.NewRequest(http.MethodPost, "/api/feishu-web/job", strings.NewReader(`{"kind":"recent"}`))
 	req.Host = "127.0.0.1:7801"
+	req.Header.Set(tokenHeader, s.token)
 	rec := httptest.NewRecorder()
 	s.mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "浏览器扩展没有连上") {

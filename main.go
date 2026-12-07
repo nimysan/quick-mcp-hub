@@ -368,7 +368,10 @@ func runUI(mgr *channels.Manager, logPath string, port int, noBrowser bool) int 
 		log.Printf("已经有一份 mcp-hub 在运行，打开它的页面：%s", url)
 		// -no-browser 在这条路上也得算数：服务器场景下不该弹窗口。
 		if !noBrowser {
-			webui.OpenInBrowser(url)
+			// 配置页口令在那个进程的内存里，从它写下的文件读出来（见
+			// webui.ReadToken）。读不到就打开不带口令的地址 —— 页面会提示
+			// 从托盘菜单重新打开，比什么都不做好。
+			webui.OpenInBrowser(webui.WithToken(url, webui.ReadToken()))
 		}
 		return 0
 	}
@@ -383,11 +386,19 @@ func runUI(mgr *channels.Manager, logPath string, port int, noBrowser bool) int 
 	// atomic 存——托盘的回调在另一个 goroutine 上读它。
 	var pageURL atomic.Value
 	pageURL.Store(fmt.Sprintf("http://127.0.0.1:%d", port))
+	// 口令文件只对本次运行有意义，退出时清掉。
+	defer webui.RemoveToken()
+
 	srv.OnReady = func(url string) {
 		pageURL.Store(url)
-		if !noBrowser {
-			webui.OpenInBrowser(url)
+		if noBrowser {
+			// 这条路上没有窗口会被打开，用户得自己访问 —— 所以必须把带口令的
+			// 地址说出来，否则页面一个接口都调不动。默认路径不打印它，免得
+			// 口令长期留在日志文件里。
+			log.Printf("配置页地址（含口令，不要外传）：%s", webui.WithToken(url, srv.Token()))
+			return
 		}
+		webui.OpenInBrowser(webui.WithToken(url, srv.Token()))
 	}
 
 	srvErr := make(chan error, 1)
@@ -400,7 +411,9 @@ func runUI(mgr *channels.Manager, logPath string, port int, noBrowser bool) int 
 		}
 	}()
 
-	openPage := func() { webui.OpenInBrowser(pageURL.Load().(string)) }
+	// 托盘的「打开配置页」要带上口令：OpenInBrowser 在找不到已有窗口时会新开
+	// 一个，那个新窗口的 sessionStorage 是空的，没有口令就一个接口都调不动。
+	openPage := func() { webui.OpenInBrowser(webui.WithToken(pageURL.Load().(string), srv.Token())) }
 	// 退出要退干净：先关掉配置页面窗口，再停服务。
 	//
 	// 两件事有先后：那个窗口属于浏览器进程，不属于我们，所以必须在服务还活着
@@ -418,7 +431,9 @@ func runUI(mgr *channels.Manager, logPath string, port int, noBrowser bool) int 
 		Icon:    assets.Icon,
 		Tooltip: "mcp-hub · 渠道配置",
 		OnOpen:  openPage,
-		OnLog:   func() { webui.OpenInBrowser(pageURL.Load().(string) + "/api/log") },
+		// 「查看日志」是顶层导航，带不了自定义头，所以口令走 query 参数 ——
+		// 拼在 /api/log 之后，顺序不能反。
+		OnLog:   func() { webui.OpenInBrowser(webui.WithToken(pageURL.Load().(string)+"/api/log", srv.Token())) },
 		ShowLog: logPath != "",
 		OnQuit:  quit,
 	})
