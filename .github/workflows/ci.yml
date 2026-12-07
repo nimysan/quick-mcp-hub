@@ -221,8 +221,17 @@ jobs:
     name: 发布 GitHub Release
     # 版本的事实来源就是这个 tag 和它的 Release 资产，不再往 S3/CDN 传一份。
     #
-    # 幂等：同一个 tag 重跑（重新触发流水线、或补传产物）不会失败 ----
-    # Release 已存在就 upload --clobber 覆盖资产，而不是报「already exists」。
+    #
+    # 先建**草稿**，把资产全部传进草稿，核对齐全之后才发布 —— 这个顺序是
+    # release immutability 要求的：那个开关一旦打开，已发布 Release 的资产和
+    # tag 就不能再改，发布后补传会被拒（HTTP 422）。草稿阶段还能改，所以把
+    # 「传齐」和「核对」都放在发布之前。
+    #
+    # 为什么要开那个开关：安装包和 SHA256SUMS 是同一个 Release 的两个资产。
+    # 资产可被覆盖时，能换掉安装包的人也能同时换掉校验和文件，客户核对照样
+    # 一致 —— 校验和因此起不到作用。锁住资产，它才重新有意义。
+    #
+    # 幂等：重跑时按上一次留下的状态分三种处理，见「看上次留下了什么」。
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     needs: [build, installer-windows]
@@ -256,7 +265,43 @@ jobs:
             ls dist/pkg/*-"${t}".zip >/dev/null 2>&1 || { echo "::error::缺少 ${t} 的发布包"; exit 1; }
           done
 
-      - name: 建 Release 并上传资产
+      - name: 看上次留下了什么
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          state=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null || echo none)
+          case "$state" in
+            none)
+              echo "没有同名 Release，正常新建"
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+              ;;
+            true)
+              # 草稿不受 immutability 保护，删掉重来最干净 —— 否则资产会叠在
+              # 上一次的半成品上。不带 --cleanup-tag，所以 tag 本身不动。
+              echo "上次留下了草稿，删掉重来"
+              gh release delete "$TAG" --yes
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+              ;;
+            false)
+              # 已发布：资产和 tag 都锁住了，改不动也不该改。资产齐全就当这次
+              # 什么都不用做（误触重跑不该把流水线弄红）；不齐全则只能换版本号。
+              n=$(gh release view "$TAG" --json assets -q '.assets | length')
+              if [ "$n" -ge 8 ]; then
+                echo "Release ${TAG} 已发布，${n} 个资产齐全，本次跳过"
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "::error::Release ${TAG} 已发布但只有 ${n} 个资产。开了 release immutability 之后补不上去，请发一个新的版本号。"
+                exit 1
+              fi
+              ;;
+          esac
+
+      - name: 建草稿并上传资产
+        if: steps.gate.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           # gh 默认从 git remote 推断仓库。这个 job 只稀疏检出了更新日志，
@@ -291,20 +336,17 @@ jobs:
             echo "不退出会在安装时报文件被占用。"
           } > notes.md
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release ${TAG} 已存在，覆盖上传资产并刷新说明"
-            gh release upload "$TAG" dist/pkg/*.zip dist/pkg/*.exe dist/pkg/SHA256SUMS*.txt --clobber
-            gh release edit "$TAG" --notes-file notes.md
-          else
-            # 不用 --verify-tag：它要在本地 git 里查这个 tag，而这里只是浅的稀疏
-            # 检出，不带 tag。tag 存在本来就由 job 的 if 条件（refs/tags/v*）保证。
-            gh release create "$TAG" \
-              --title "$TAG" \
-              --notes-file notes.md \
-              dist/pkg/*.zip dist/pkg/*.exe dist/pkg/SHA256SUMS*.txt
-          fi
+          # --draft 是这条流水线的关键：发布推迟到资产核对通过之后。
+          # 不用 --verify-tag：它要在本地 git 里查这个 tag，而这里只是浅的稀疏
+          # 检出，不带 tag。tag 存在本来就由 job 的 if 条件（refs/tags/v*）保证。
+          gh release create "$TAG" \
+            --draft \
+            --title "$TAG" \
+            --notes-file notes.md \
+            dist/pkg/*.zip dist/pkg/*.exe dist/pkg/SHA256SUMS*.txt
 
-      - name: 核对资产并写任务摘要
+      - name: 核对草稿资产（发布前最后一道）
+        if: steps.gate.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -312,11 +354,33 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF#refs/tags/}"
           # 不看上一步的退出码就算完：以资产清单为准，确认 8 个文件都在。
+          # 这一步刻意在发布之前 —— 发布之后资产就锁死了，少一个也补不上。
           gh release view "$TAG" --json assets \
             -q '.assets[] | "\(.name)\t\(.size)"' | tee assets.txt
           n=$(wc -l < assets.txt | tr -d ' ')
-          [ "$n" -ge 8 ] || { echo "::error::Release 资产只有 ${n} 个，少于 8"; exit 1; }
+          [ "$n" -ge 8 ] || { echo "::error::草稿里只有 ${n} 个资产，少于 8，不发布"; exit 1; }
+          while read -r name size; do
+            [ "${size:-0}" -gt 0 ] || { echo "::error::资产 ${name} 是 0 字节"; exit 1; }
+          done < assets.txt
 
+      - name: 发布草稿
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          # 开了 release immutability 之后，保护是在这一刻生效的。
+          gh release edit "$TAG" --draft=false
+          state=$(gh release view "$TAG" --json isDraft -q .isDraft)
+          [ "$state" = "false" ] || { echo "::error::发布后仍是草稿状态"; exit 1; }
+
+      - name: 写下载地址摘要
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
           BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
           {
             echo "## ${TAG} 下载地址"
