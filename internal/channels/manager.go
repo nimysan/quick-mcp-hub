@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -227,10 +229,80 @@ func (m *Manager) Delete(typ, account string) error {
 // Test 验证一个渠道实例能否连通。
 // values 非空时用表单里的临时值测（含刚填、尚未保存的密码）；
 // 为空时用已保存的实例 + 密码管理器里的凭据测。
+// guardSecretReuse 拦住「拿已存的凭据去连一个被改过的目标」。
+//
+// 表单里密码留空表示「沿用已经存好的那条凭据」，这对「只改个端口再测一次」
+// 是必要的便利。但表单里的服务器地址是调用方给的：如果它和已存实例不一致，
+// 这次测试就会把用户的邮箱授权码或 API 令牌发到调用方指定的那台机器上。
+//
+// 配置页没有登录，调用方不等于用户本人 —— 一个恶意网页（见 webui.guard 说的
+// DNS rebinding）就能用这条路径把凭据取走。所以密码留空时，连接目标必须和
+// 已存的完全一致；想换目标，就得重新把密码输一遍。
+func (m *Manager) guardSecretReuse(d Descriptor, account string, values map[string]string) error {
+	if len(values) == 0 {
+		return nil // 没有表单值，用的就是已存实例，没有被改的余地
+	}
+	if d.SecretField == "" {
+		return nil // 这类渠道没有密码字段（如分享链接），不涉及钥匙串凭据
+	}
+	if strings.TrimSpace(values[d.SecretField]) != "" {
+		return nil // 用的是刚填进来的密码，不会去取钥匙串里那条
+	}
+	got, ok, err := m.store.Get(d.Type, account)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		// 没有已存实例，钥匙串里也不会有这条凭据，让后面的流程照常报「没有凭据」
+		return nil
+	}
+	_, _, settings, err := d.Validate(values)
+	if err != nil {
+		return err
+	}
+	changed := changedConnectionFields(got.Settings, settings)
+	if len(changed) == 0 {
+		return nil
+	}
+	label := d.SecretField
+	if f, ok := d.Field(d.SecretField); ok {
+		label = f.Label
+	}
+	return fmt.Errorf("连接信息已改动（%s），请重新填写%s后再测试", strings.Join(changed, "、"), label)
+}
+
+// changedConnectionFields 列出两套 settings 里取值不同的字段，写开关不计。
+//
+// 写开关只决定「哪些工具对模型可见」，不改变凭据发往哪台服务器，所以动它
+// 不该逼用户重输一遍密码。
+func changedConnectionFields(saved, form map[string]string) []string {
+	seen := make(map[string]bool, len(saved)+len(form))
+	for k := range saved {
+		seen[k] = true
+	}
+	for k := range form {
+		seen[k] = true
+	}
+	var out []string
+	for k := range seen {
+		if k == httpchan.AllowWriteField || k == wasmplug.AllowWriteField {
+			continue
+		}
+		if saved[k] != form[k] {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out) // 报错信息要稳定，map 遍历顺序不定
+	return out
+}
+
 func (m *Manager) Test(ctx context.Context, typ, account string, values map[string]string) error {
 	d, ok := ByType(typ)
 	if !ok {
 		return fmt.Errorf("未知渠道类型 %q", typ)
+	}
+	if err := m.guardSecretReuse(d, account, values); err != nil {
+		return err
 	}
 
 	switch d.Kind {
@@ -284,6 +356,9 @@ func (m *Manager) Identify(ctx context.Context, typ, account string, values map[
 	if !ok {
 		return nil, fmt.Errorf("未知渠道类型 %q", typ)
 	}
+	if err := m.guardSecretReuse(d, account, values); err != nil {
+		return nil, err
+	}
 	if d.Kind == KindPlugin {
 		return m.testPlugin(ctx, d, account, values)
 	}
@@ -320,6 +395,9 @@ func (m *Manager) CheckSteps(ctx context.Context, typ, account string, values ma
 	d, ok := ByType(typ)
 	if !ok {
 		return nil, fmt.Errorf("未知渠道类型 %q", typ)
+	}
+	if err := m.guardSecretReuse(d, account, values); err != nil {
+		return nil, err
 	}
 	if d.Kind == KindMail {
 		cfg, err := m.mailConfig(d, account, values)

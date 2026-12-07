@@ -42,7 +42,7 @@ func TestNoInlineHandlersWithInterpolation(t *testing.T) {
 func TestIndexIsNotCacheable(t *testing.T) {
 	s := New(nil, "test")
 	rec := httptest.NewRecorder()
-	s.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	s.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7801/", nil))
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("首页应当 200，实际 %d", rec.Code)
