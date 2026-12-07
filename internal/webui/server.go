@@ -53,25 +53,47 @@ type Server struct {
 	// OnReady 在监听端口绑定成功、开始服务之前调用一次，参数是页面地址。
 	// 用来自动把窗口打开 —— 放在绑定之后才调，是为了不让用户看到一个指向
 	// 还没起来的服务的窗口（那会显示「无法连接」）。
+	//
+	// 参数是**不带口令**的地址。要带的话用 WithToken(url, s.Token())：
+	// 拼 /api/log 这种子路径时顺序不能错，所以不在这里就把 query 加上。
 	OnReady func(url string)
+
+	// token 是这次启动的配置页口令，见 token.go。
+	token string
 }
 
 func New(mgr *channels.Manager, version string) *Server {
 	s := &Server{mgr: mgr, version: version, mux: http.NewServeMux()}
+	tok, err := newToken()
+	if err != nil {
+		// 留空就等于把 /api 全部锁死（checkToken 在没有口令时一律拒绝）。
+		// 这是故意的：宁可页面用不了，也不要静默少一道闸。
+		log.Printf("生成配置页口令失败，配置页将拒绝所有请求: %v", err)
+	}
+	s.token = tok
+	// 口令文件在 Listen 里才写：只有真的开始服务了，别的进程才需要读它。
+	// 放在这里会让每个只构造 Server 的单元测试都去碰用户真实的配置目录。
 	s.routes()
 	return s
 }
 
+// Token 返回这次启动的配置页口令。
+func (s *Server) Token() string { return s.token }
+
 func (s *Server) routes() {
-	// 每个端点都过 guard 的两道闸（环回 Host + 同站），见 guard。
-	api := func(path string, h http.HandlerFunc) { s.mux.HandleFunc(path, guard(h)) }
-	api("/", s.handleIndex)
-	api("/favicon.ico", s.handleFavicon)
+	// 页面本身、图标、探测端点：过 guard 的两道闸（环回 Host + 同站）。
+	// 它们不要口令，理由见 needToken 的说明。
+	open := func(path string, h http.HandlerFunc) { s.mux.HandleFunc(path, guard(h)) }
+	open("/", s.handleIndex)
+	open("/favicon.ico", s.handleFavicon)
 	// healthz 是**单实例探测**用的，由第二次双击起来的那个进程发起，只回版本号。
 	// 它同样要过闸：探测是本机发的 HTTP 请求（Host 是 127.0.0.1，又不带浏览器
 	// 那两个头），两道闸都放过；而恶意网页靠它能探出「这台机器装了 mcp-hub」，
 	// 没有理由把这个指纹白送出去。
-	api("/healthz", s.handleHealthz)
+	open("/healthz", s.handleHealthz)
+	// 每个 /api 端点再加第三道闸：口令。napcatRoutes / feishuWebRoutes 收到的
+	// 就是这个 api，所以它们注册的端点自动带上三道闸。
+	api := func(path string, h http.HandlerFunc) { s.mux.HandleFunc(path, guard(s.needToken(h))) }
 	api("/api/descriptors", s.handleDescriptors)
 	api("/api/channels", s.handleChannels) // GET 列表 / POST 保存
 	api("/api/channels/test", s.handleTest)
@@ -230,6 +252,13 @@ func (s *Server) Listen(ctx context.Context, port int) error {
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 	}()
+	// 端口绑上了，把口令留给第二次双击起来的那个进程读（见 ReadToken）。
+	// 失败不影响本进程，只是那条路会打开一个要求重新打开的页面。
+	if s.token != "" {
+		if err := writeToken(s.token); err != nil {
+			log.Printf("写配置页口令文件失败（第二次双击可能打不开页面）: %v", err)
+		}
+	}
 	log.Printf("渠道配置页面：http://%s", ln.Addr())
 	fmt.Printf("在浏览器打开：http://%s\n", ln.Addr())
 	if s.OnReady != nil {

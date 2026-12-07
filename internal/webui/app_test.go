@@ -115,6 +115,7 @@ func TestLogEndpoint(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/api/log", nil)
 	r.Host = "127.0.0.1:7801"
 	r.Header.Set("Sec-Fetch-Site", "same-origin")
+	r.Header.Set(tokenHeader, s.token)
 	s.mux.ServeHTTP(rec, r)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("状态 %d: %s", rec.Code, rec.Body.String())
@@ -129,6 +130,7 @@ func TestLogEndpoint(t *testing.T) {
 	r2 := httptest.NewRequest(http.MethodGet, "/api/log", nil)
 	r2.Host = "127.0.0.1:7801"
 	r2.Header.Set("Sec-Fetch-Site", "same-origin")
+	r2.Header.Set(tokenHeader, s2.token)
 	s2.mux.ServeHTTP(rec2, r2)
 	if rec2.Code != http.StatusNotFound {
 		t.Errorf("没有日志文件时状态 %d，想要 404", rec2.Code)
